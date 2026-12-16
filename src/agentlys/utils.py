@@ -6,6 +6,8 @@ import logging
 import re
 import typing
 import warnings
+import weakref
+from copy import deepcopy
 from inspect import Parameter
 from io import StringIO
 from typing import Any
@@ -77,65 +79,42 @@ def truncate_with_marker(
 def limit_data_size(
     data: list[dict[str, str]], character_limit: int = 10000
 ) -> list[dict[str, str]]:
-    # Helper function to get total character count for a given row
-    def get_row_char_count(row: dict[str, str]) -> int:
-        return (
-            sum(len(str(value)) + len(str(key)) for key, value in row.items())
-            + len(row)
-            - 1
-        )
-
-    # Helper function to limit the characters per field in a row
-    def limit_row_chars(
-        row: dict[str, str], char_limit_per_field: int
-    ) -> dict[str, str]:
-        return {key: str(value)[:char_limit_per_field] for key, value in row.items()}
-
-    # Initialize the resulting data list and the character counter
-    result_data = []
-    total_char_count = 0
-
+    """Keep whole rows within the key/value budget, clipping only a lone first row."""
+    remaining = character_limit
+    result = []
     for row in data:
-        # Calculate the character count for the current row
-        row_char_count = get_row_char_count(row)
-
-        # If adding this row will exceed the limit
-        if total_char_count + row_char_count > character_limit:
-            # If this is the only row we are processing, then limit characters per field
-            if len(result_data) == 0:
-                avg_chars_per_field = (character_limit - total_char_count) // len(row)
-                if avg_chars_per_field < 1:
-                    raise ValueError(
-                        "Too many fields to display data within the character limit."
-                    )
-                limited_row = limit_row_chars(row, avg_chars_per_field)
-                result_data.append(limited_row)
+        remaining -= sum(len(str(k)) + len(str(v)) for k, v in row.items())
+        remaining -= max(0, len(row) - 1)  # separators
+        if remaining >= 0:
+            result.append(row)
+            continue
+        if result:
             break
+        if len(row) > character_limit:
+            raise ValueError(
+                "Too many fields to display data within the character limit."
+            )
+        per_field = character_limit // len(row)
+        return [{k: str(v)[:per_field] for k, v in row.items()}]
+    return result
 
-        # Otherwise, add this row to the result and update the total character count
-        result_data.append(row)
-        total_char_count += row_char_count
 
-    return result_data
-
-
-def _dump_rows_csv(rows: list[dict]) -> str:
-    # Use the union of keys across rows: heterogeneous dicts are a routine
-    # shape for query results, and DictWriter raises on keys missing from
-    # fieldnames.
-    header = []
-    seen_keys = set()
-    for row in rows:
-        for key in row:
-            if key not in seen_keys:
-                seen_keys.add(key)
-                header.append(key)
+def _dump_rows_csv(rows: list[dict], character_limit: int | None = None) -> str | None:
+    # Keep columns in first-seen order across heterogeneous query results.
+    header = dict.fromkeys(key for row in rows for key in row)
+    # With disjoint keys, padding every row to the union of columns can take
+    # quadratic space. Skip this prefix if the commas alone exceed the budget.
+    if character_limit and (len(header) - 1) * (len(rows) + 1) > character_limit:
+        return None
     with StringIO() as output:
-        writer = csv.DictWriter(output, fieldnames=header, restval="")
-        writer.writeheader()
-        writer.writerows(rows)
+        writer = csv.writer(output)
+        writer.writerow(header)
+        writer.writerows(map(row.get, header) for row in rows)
         value = output.getvalue().strip()
-    return value.replace("\r\n", "\n").replace("\r", "\n")
+    value = value.replace("\r\n", "\n").replace("\r", "\n")
+    if character_limit and len(value) > character_limit:
+        return None
+    return value
 
 
 def csv_dumps(data: list[dict], character_limit: typing.Optional[int] = None) -> str:
@@ -151,18 +130,11 @@ def csv_dumps(data: list[dict], character_limit: typing.Optional[int] = None) ->
     else:
         limited_data = data
 
-    output = _dump_rows_csv(limited_data)
-
-    if character_limit:
-        # limit_data_size only counts populated key/value pairs, but the union
-        # header pads every row with one cell per column: rows with mostly
-        # disjoint keys can blow past the limit after serialization. Drop rows
-        # until the CSV fits.
-        while len(output) > character_limit and len(limited_data) > 1:
-            limited_data = limited_data[: len(limited_data) // 2]
-            output = _dump_rows_csv(limited_data)
-        if len(output) > character_limit:
+    # Recompute the header after each cut, since later rows may add columns.
+    while (output := _dump_rows_csv(limited_data, character_limit)) is None:
+        if len(limited_data) <= 1:
             return "Error: Too many fields to display data within the character limit."
+        limited_data = limited_data[: len(limited_data) // 2]
 
     csv_content = f"```csv\n{output}\n```"
 
@@ -410,39 +382,71 @@ def _parse_docstring(func_name, docstring, signature_params):
     return description, param_descriptions
 
 
-def inspect_schema(f):
-    kw = {}
-    param_descriptions = {}
-    signature = inspect.signature(f)
+# Building a Pydantic model dominates repeated tool registration. Key by the
+# underlying function so the cache never holds a bound method (or its owner).
+_parameter_schemas = weakref.WeakKeyDictionary()
 
-    # Parse docstring and clean up the description
-    description = None
-    if f.__doc__:
-        description, param_descriptions = _parse_docstring(
-            f.__name__, f.__doc__, set(signature.parameters)
-        )
 
-    # Get function parameters
-    for n, o in signature.parameters.items():
-        # Skip 'self' parameter and 'from_response' parameter
-        if n in ["self", "from_response"]:
-            continue
-        annotation = o.annotation if o.annotation != Parameter.empty else Any
-        default = ... if o.default == Parameter.empty else o.default
+def _build_parameters(name, params, descriptions):
+    fields = {}
+    for param in params:
+        annotation = Any if param.annotation is Parameter.empty else param.annotation
+        default = ... if param.default is Parameter.empty else param.default
+        if param.name in descriptions:
+            default = Field(default=default, description=descriptions[param.name])
+        fields[param.name] = (annotation, default)
 
-        # Create Field with description if available
-        if n in param_descriptions:
-            kw[n] = (
-                annotation,
-                Field(default=default, description=param_descriptions[n]),
-            )
-        else:
-            kw[n] = (annotation, default)
-
-    s = create_model(
-        f"Input for `{f.__name__}`", __config__=AllowNonTypedParamsConfig, **kw
+    return create_model(
+        f"Input for `{name}`", __config__=AllowNonTypedParamsConfig, **fields
     ).model_json_schema(mode="validation", schema_generator=OmitClassJsonSchema)
-    return dict(name=f.__name__, description=description, parameters=s)
+
+
+def _parameter_schema(f, params, descriptions):
+    target = getattr(f, "__func__", f)
+    # Mutable defaults can change in place without changing the signature.
+    if not inspect.isfunction(target) or any(
+        p.default is not Parameter.empty
+        and type(p.default) not in (str, int, float, bool, type(None))
+        for p in params
+    ):
+        return _build_parameters(f.__name__, params, descriptions)
+
+    cached = _parameter_schemas.get(target)
+    if cached is not None:
+        name, previous, docs, schema = cached
+        if (
+            name == f.__name__
+            and docs == descriptions
+            and len(previous) == len(params)
+            and all(
+                a.name == b.name
+                and a.annotation is b.annotation
+                and a.default is b.default
+                for a, b in zip(previous, params)
+            )
+        ):
+            return deepcopy(schema)
+
+    schema = _build_parameters(f.__name__, params, descriptions)
+    _parameter_schemas[target] = (f.__name__, params, descriptions, schema)
+    return deepcopy(schema)
+
+
+def inspect_schema(f):
+    signature = inspect.signature(f)
+    description, descriptions = _parse_docstring(
+        f.__name__, f.__doc__ or "", set(signature.parameters)
+    )
+    params = tuple(
+        p
+        for p in signature.parameters.values()
+        if p.name not in ("self", "from_response")
+    )
+    return {
+        "name": f.__name__,
+        "description": description,
+        "parameters": _parameter_schema(f, params, descriptions),
+    }
 
 
 def get_event_loop_or_create():

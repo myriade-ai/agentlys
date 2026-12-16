@@ -130,9 +130,7 @@ class TestParseTemplateSubsections(unittest.TestCase):
 
         mock_create = AsyncMock(return_value=_FakeMsg())
         with patch.object(agent.provider.client.messages, "create", mock_create):
-            import asyncio
-
-            asyncio.get_event_loop().run_until_complete(agent.provider.fetch_async())
+            agent.provider.fetch()
 
         kwargs = mock_create.call_args.kwargs
 

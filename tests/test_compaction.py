@@ -49,6 +49,21 @@ class TestCompactionMessagePart(unittest.TestCase):
         msg = Message(role="user", content="Hello")
         self.assertFalse(msg.has_compaction)
 
+    def test_reload_keeps_only_the_latest_summary_and_following_turns(self):
+        agent = Agentlys(api_key="test")
+        history = [
+            Message(role="user", parts=[MessagePart(type="compaction", content="old")]),
+            Message(role="assistant", content="already summarized"),
+            Message(role="user", parts=[MessagePart(type="compaction", content="new")]),
+            Message(role="user", content="question"),
+            Message(role="assistant", content="answer"),
+        ]
+        agent.load_messages(history)
+        self.assertEqual(
+            [msg.parts[0].content for msg in agent.messages],
+            ["new", "question", "answer"],
+        )
+
     def test_from_anthropic_dict_parses_compaction(self):
         msg = Message.from_anthropic_dict(
             role="assistant",
