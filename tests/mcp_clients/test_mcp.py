@@ -1,23 +1,15 @@
-import os
+import sys
+from pathlib import Path
 
 import pytest
 from agentlys import Agentlys
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-currentdir = os.path.dirname(__file__)
-
-# Create server parameters for stdio connection
+# Run the server with the same locked MCP version as the client.
 server_params = StdioServerParameters(
-    command="uv",
-    args=[
-        "run",
-        "--with",
-        "mcp[cli]",
-        "mcp",
-        "run",
-        currentdir + "/server.py",
-    ],
+    command=sys.executable,
+    args=[str(Path(__file__).with_name("server.py"))],
 )
 
 

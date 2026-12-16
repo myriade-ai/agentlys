@@ -26,3 +26,7 @@ def get_file(file_name: str) -> str:
     if file_name not in FILES:
         raise ValueError("File " + file_name + " not found")
     return FILES[file_name]
+
+
+if __name__ == "__main__":
+    mcp.run()

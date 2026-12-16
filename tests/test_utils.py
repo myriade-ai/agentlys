@@ -45,6 +45,9 @@ class TestLimitDataSizeUpdated(unittest.TestCase):
         expected = [{"name": "Alice", "age": "25", "city": "New York"}]
         self.assertEqual(result, expected)
 
+    def test_empty_rows_do_not_increase_the_budget(self):
+        self.assertEqual(limit_data_size([{}, {"k": "12"}], character_limit=2), [{}])
+
 
 class TestCsvDumps(unittest.TestCase):
     def test_normalizes_line_endings(self):
@@ -70,6 +73,14 @@ class TestCsvDumps(unittest.TestCase):
         self.assertLessEqual(len(output), 1200)
         self.assertTrue(output.startswith("```csv"))
         self.assertIn("rows displayed", output)
+
+    def test_sparse_prefix_keeps_column_order_quoting_and_exact_row_count(self):
+        data = [{"b": "x,y"}, {"a": '"'}] + [{key: 1} for key in "cdefgh"]
+        output = csv_dumps(data, character_limit=18)
+        self.assertEqual(
+            output,
+            '```csv\nb,a\n"x,y",\n,""""\n```\n\n... 2 of 8 rows displayed.',
+        )
 
 
 plot_widget = """
@@ -348,6 +359,28 @@ def function_with_unknown_subsection(a: int):
 
 class TestInspectSchema(unittest.TestCase):
     maxDiff = None
+
+    def test_registration_reads_changed_parameter_docs_and_defaults(self):
+        def find(limit: int = 1):
+            """Find rows."""
+
+        inspect_schema(find)
+        find.__doc__ = "Find rows.\n\nArgs:\n    limit: Maximum rows"
+        find.__defaults__ = (5,)
+        prop = inspect_schema(find)["parameters"]["properties"]["limit"]
+        self.assertEqual(prop["description"], "Maximum rows")
+        self.assertEqual(prop["default"], 5)
+
+    def test_mutable_parameter_defaults_are_read_on_each_registration(self):
+        values = ["one"]
+
+        def find(tags: list[str] = values):
+            pass
+
+        inspect_schema(find)
+        values.append("two")
+        prop = inspect_schema(find)["parameters"]["properties"]["tags"]
+        self.assertEqual(prop["default"], ["one", "two"])
 
     def test_inspect_schema(self):
         result = inspect_schema(sums)

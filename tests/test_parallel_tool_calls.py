@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import pytest
 from agentlys import Agentlys
+from agentlys.chat import StopLoopException
 from agentlys.model import Message, MessagePart
 from agentlys.providers.base_provider import APIProvider
 
@@ -202,6 +203,54 @@ async def test_parallel_tool_calls_stream_async():
     # Check that function results message has both results
     function_msg = function_events[0]["message"]
     assert len(function_msg.parts) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupt", ["close", "cancel", "stop"])
+async def test_interrupted_stream_drains_other_tool_calls(interrupt):
+    started = asyncio.Event()
+    cleaned_up = asyncio.Event()
+    release = asyncio.Event()
+
+    async def get_time(city: str):
+        started.set()
+        try:
+            await asyncio.wait_for(release.wait(), timeout=5)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0)  # asynchronous resource cleanup
+            cleaned_up.set()
+            raise
+
+    async def get_weather(city: str):
+        await started.wait()
+        if interrupt == "stop":
+            raise StopLoopException()
+        return "sunny"
+
+    agent = Agentlys()
+    agent.add_function(get_time)
+    agent.add_function(get_weather)
+    stream = agent.run_conversation_stream_async("weather and time")
+    with patch.object(
+        agent.provider, "fetch_stream_async", _mock_stream_with_parallel_calls
+    ):
+        try:
+            async for event in stream:
+                if event["type"] == "tool_result":
+                    assert event["data"]["function_name"] == "get_weather"
+                    if interrupt == "close":
+                        await stream.aclose()
+                    else:
+                        waiting = asyncio.create_task(anext(stream))
+                        await asyncio.sleep(0)
+                        waiting.cancel()
+                        with pytest.raises(asyncio.CancelledError):
+                            await waiting
+                    break
+            assert cleaned_up.is_set()
+        finally:
+            release.set()
+            await stream.aclose()
 
 
 async def slow_tool_a() -> str:

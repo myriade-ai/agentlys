@@ -675,6 +675,39 @@ def test_load_messages_drops_unregistered_existing_tool_references():
     assert agent.messages[0].parts[0].tool_references == ["_dummy_fn_a"]
 
 
+def test_agents_can_restore_the_same_history_with_different_tools_and_thinking():
+    reply = Message(
+        role="assistant",
+        parts=[
+            MessagePart(type="thinking", thinking="plan", thinking_signature="sig"),
+            MessagePart(
+                type="function_call",
+                function_call={"name": "tool_search", "arguments": {"query": "find"}},
+                function_call_id="call_search",
+            ),
+        ],
+        usage={"output_tokens": 15},
+    )
+    result = _stored_search_result("_dummy_fn_a, _dummy_fn_b")
+    result.parts[0].tool_references = ["_dummy_fn_a", "_dummy_fn_b"]
+    history = [reply, result]
+    restricted, full = Agentlys(), Agentlys()
+    restricted.add_function(_dummy_fn_a)
+    full.add_function(_dummy_fn_a)
+    full.add_function(_dummy_fn_b)
+
+    restricted.load_messages(history)
+    full.load_messages(history, keep_thinking=True)
+
+    assert restricted.messages[0].thinking is None
+    assert restricted.messages[0].usage == reply.usage
+    assert restricted.messages[1].parts[0].tool_references == ["_dummy_fn_a"]
+    assert full.messages[0].thinking == "plan"
+    assert full.messages[0].is_live
+    assert not reply.is_live
+    assert full.messages[1].parts[0].tool_references == ["_dummy_fn_a", "_dummy_fn_b"]
+
+
 def test_load_messages_leaves_regular_results_alone():
     agent = Agentlys(provider=APIProvider.ANTHROPIC)
     agent.add_function(_dummy_fn_a)

@@ -14,6 +14,7 @@ import typing
 import uuid
 import warnings
 import weakref
+from contextlib import aclosing
 from typing import TYPE_CHECKING, Type
 
 from PIL import Image as PILImage
@@ -798,43 +799,34 @@ class Agentlys(AgentlysBase):
         dropped.  Opt in only if you persist ``thinking`` and
         ``thinking_signature`` byte-for-byte, in their original order.
         """
-        # If compaction checkpoints exist, only load from the latest one onward
-        # (older messages were already summarized into the compaction message)
-        latest_compaction_idx = None
-        for i, msg in enumerate(messages):
-            if any(p.type == "compaction" for p in (msg.parts or [])):
-                latest_compaction_idx = i
-
-        if latest_compaction_idx is not None:
-            messages = messages[latest_compaction_idx:]
-
-        for msg in messages:
-            if msg.role != "assistant":
+        # Agents can share a stored history but have different tools and
+        # replay settings. Copy only the messages and parts we edit.
+        restored = []
+        for msg in reversed(messages):
+            if not msg.parts:
                 continue
-            if not keep_thinking:
-                # Default: drop them.  A caller that re-serializes thinking
-                # from storage may have lost the signature or the ordering,
-                # and the Anthropic docs confirm omitting thinking from prior
-                # turns is accepted.
-                msg.parts = [p for p in msg.parts if p.type != "thinking"]
-                continue
-            # A thinking block needs its signature — send one without and the
-            # API rejects the request.
-            msg.parts = [
-                p for p in msg.parts if p.type != "thinking" or p.thinking_signature
-            ]
-            # Tell the provider these blocks are replayable as-is.
-            msg.is_live = any(p.type == "thinking" for p in msg.parts)
+            if msg.role == "assistant" and (
+                msg.is_live or any(p.type == "thinking" for p in msg.parts)
+            ):
+                msg = copy.copy(msg)
+                msg.parts = [
+                    p
+                    for p in msg.parts
+                    if p.type != "thinking" or (keep_thinking and p.thinking_signature)
+                ]
+                msg.is_live = any(p.type == "thinking" for p in msg.parts)
+            elif msg.role == "function":
+                msg = self._rehydrate_tool_references(msg)
+            if msg.parts:
+                restored.append(msg)
+            # Everything older is covered by this summary.
+            if msg.has_compaction:
+                break
 
-        # Remove messages that became empty after thinking block removal
-        # (e.g. assistant messages that contained only thinking parts)
-        messages = [m for m in messages if m.parts]
+        restored.reverse()
+        self.messages = restored
 
-        self._rehydrate_tool_references(messages)
-
-        self.messages = messages
-
-    def _rehydrate_tool_references(self, messages: list[Message]) -> None:
+    def _rehydrate_tool_references(self, msg: Message) -> Message:
         """Rebuild ``tool_references`` on stored tool-search results.
 
         A discovered tool stays loaded only through the ``tool_reference``
@@ -851,18 +843,26 @@ class Agentlys(AgentlysBase):
         found in available tools".  Register tools before loading messages.
         """
         search_name = self._tool_search_function_name
-        for msg in messages:
-            if msg.role != "function":
+        restored = msg
+        for i, part in enumerate(msg.parts):
+            if part.type != "function_result":
                 continue
-            for part in msg.parts:
-                if part.type != "function_result":
-                    continue
-                if part.tool_references is not None:
-                    part.tool_references = [
-                        name for name in part.tool_references if name in self.functions
-                    ]
-                elif search_name is not None and msg.name == search_name:
-                    part.tool_references = self._parse_tool_references(part.content)
+            if part.tool_references is not None:
+                names = [
+                    name for name in part.tool_references if name in self.functions
+                ]
+            elif search_name is not None and msg.name == search_name:
+                names = self._parse_tool_references(part.content)
+            else:
+                continue
+
+            if names != part.tool_references:
+                if restored is msg:
+                    restored = copy.copy(msg)
+                    restored.parts = msg.parts.copy()
+                restored.parts[i] = copy.copy(part)
+                restored.parts[i].tool_references = names
+        return restored
 
     def _parse_tool_references(self, content: typing.Optional[str]) -> list[str]:
         if not content or content.strip() == "[]":
@@ -877,35 +877,29 @@ class Agentlys(AgentlysBase):
         defer_loading: bool = False,
     ):
         if function_schema is None:
-            # We try to infer the function schema from the function
             function_schema = inspect_schema(function)
+        else:
+            # Search configuration belongs to this agent, even when two
+            # agents register the same caller-provided schema.
+            function_schema = function_schema.copy()
 
-        if defer_loading:
-            function_schema["defer_loading"] = True
-
-        # Auto-defer when tool search is enabled
-        if (
+        name = function_schema["name"]
+        if defer_loading or (
             self._tool_search_config
-            and not defer_loading
-            and function_schema["name"] not in self._tool_search_config.always_loaded
-            and function_schema["name"] != self._tool_search_function_name
+            and name not in self._tool_search_config.always_loaded
+            and name != self._tool_search_function_name
         ):
             function_schema["defer_loading"] = True
 
-        # Re-registering a name replaces the previous function. Dispatch
-        # (self.functions) is last-wins, so the schema list must follow:
-        # a duplicate name in functions_schema reaches the provider payload
-        # and Anthropic/OpenAI reject the whole request ("tool names must
-        # be unique").
-        name = function_schema["name"]
-        existing_index = next(
-            (i for i, s in enumerate(self.functions_schema) if s["name"] == name),
-            None,
-        )
-        if existing_index is not None:
-            self.functions_schema[existing_index] = function_schema
-        else:
-            self.functions_schema.append(function_schema)
+        # Only replacements need to find their original slot. Keep the order
+        # stable for prompt caching without scanning the list for every new tool.
+        if name in self.functions or len(self.functions) != len(self.functions_schema):
+            for i, schema in enumerate(self.functions_schema):
+                if schema["name"] == name:
+                    self.functions_schema[i] = function_schema
+                    self.functions[name] = function
+                    return
+        self.functions_schema.append(function_schema)
         self.functions[name] = function
 
     def add_tool(
@@ -930,10 +924,11 @@ class Agentlys(AgentlysBase):
 
         class_name = tool.__class__.__name__
         tool_name = f"{class_name}-{tool_id}"
-        # Get all methods and functions from the tool
-        functions = inspect.getmembers(tool, inspect.ismethod) + inspect.getmembers(
-            tool, inspect.isfunction
-        )
+        # Inspect descriptors once, keeping the historical order of bound
+        # methods first, then static methods and instance functions.
+        members = inspect.getmembers(tool)
+        functions = [(n, f) for n, f in members if inspect.ismethod(f)]
+        functions.extend((n, f) for n, f in members if inspect.isfunction(f))
         for function_name, function in functions:
             if function_name.startswith("_"):  # Skip private methods
                 continue
@@ -1324,11 +1319,7 @@ class Agentlys(AgentlysBase):
 
     def _format_callback_message(self, function_name, function_call_id, content, image):
         if isinstance(content, Message):
-            message = content
-            # TODO: Add name and function_call_id to the message
-            # message.name = function_name
-            # message.function_call_id = function_call_id
-            return message
+            return content
 
         # Tool search results get special handling — the provider layer
         # will convert tool_references into provider-specific blocks
@@ -1403,64 +1394,46 @@ class Agentlys(AgentlysBase):
             formatted_content = None
         elif isinstance(content, (int, float, bool)):
             formatted_content = str(content)
-        elif isinstance(content, object):
-            # If the function return an object, we add it as a tool
-            # NOTE: Maybe we shouldn't, and rely on a clearer signal / object type ?
+        else:
             tool_id = self.add_tool(content)
             formatted_content = f"Added tool: {tool_id}"
-        else:
-            raise ValueError(f"Invalid content type: {type(content)}")
 
-        # Build a function response message.
-        # If there's an image, create a single function_result_image part that includes
-        # both the text content and the image. This ensures we have exactly ONE tool_result
-        # per tool_use_id.
-        if image:
-            part = MessagePart(
-                type="function_result_image",
-                content=formatted_content,  # Include text content in the image part
-                image=image,
-                function_call_id=function_call_id,
-            )
-        else:
-            part = MessagePart(
-                type="function_result",
-                content=formatted_content,
-                function_call_id=function_call_id,
-            )
-
+        # Text and image must share a single result per tool call.
+        part = MessagePart(
+            type="function_result_image" if image else "function_result",
+            content=formatted_content,
+            image=image,
+            function_call_id=function_call_id,
+        )
         return Message(name=function_name, role="function", parts=[part])
 
-    def _format_callback_message_safe(
-        self, function_name, function_call_id, content, image
-    ):
-        """Format a tool result under the same error boundary as tool execution.
-
-        Formatting runs after _execute_single_tool's try/except, so a return
-        value that can't be formatted must become an error function_result the
-        model can react to — not an exception that kills the whole turn.
-        """
+    def _format_tool_result(self, function_call_id, name, content, image):
+        """Keep formatting failures local to the tool that returned the value."""
         try:
-            return self._format_callback_message(
-                function_name=function_name,
-                function_call_id=function_call_id,
-                content=content,
-                image=image,
+            message = self._format_callback_message(
+                name, function_call_id, content, image
             )
         except StopLoopException:
             raise
         except Exception as e:
-            return Message(
-                name=function_name,
+            message = Message(
+                name=name,
                 role="function",
-                parts=[
-                    MessagePart(
-                        type="function_result",
-                        content=self._format_exception(e),
-                        function_call_id=function_call_id,
-                    )
-                ],
+                content=self._format_exception(e),
+                function_call_id=function_call_id,
             )
+        return function_call_id, name, message
+
+    @staticmethod
+    def _combine_tool_results(messages: list[Message]) -> Message:
+        # Keep the name of a single result for OpenAI legacy. Anthropic needs
+        # parallel results together in a single message.
+        if len(messages) == 1:
+            return messages[0]
+        return Message(
+            role="function",
+            parts=[part for message in messages for part in message.parts],
+        )
 
     def _format_exception(self, e):
         # We clean the traceback to remove frames from __init__.py, plus the
@@ -1567,23 +1540,6 @@ class Agentlys(AgentlysBase):
         """
         return await self._call_with_signature(self.functions[name], response, **args)
 
-    def _process_tool_result(self, result: typing.Any) -> tuple[typing.Any, typing.Any]:
-        """Process tool result and handle tuple unpacking.
-
-        Returns:
-            Tuple of (content, image)
-        """
-        content = None
-        image = None
-
-        # Handle functions that return (content, image) tuples
-        if isinstance(result, tuple) and len(result) == 2:
-            content, image = result
-        else:
-            content = result
-
-        return content, image
-
     async def _execute_single_tool(
         self,
         part: MessagePart,
@@ -1592,7 +1548,6 @@ class Agentlys(AgentlysBase):
         """Execute one tool and return (function_call_id, function_name, content, image)."""
         self._check_cancel()
         name = part.function_call["name"]
-        args = part.function_call["arguments"]
         function_call_id = part.function_call_id
 
         if part.arguments_parsing_error is not None:
@@ -1606,12 +1561,13 @@ class Agentlys(AgentlysBase):
             )
             return (function_call_id, name, content, None)
 
-        content = None
-        image = None
-
         try:
+            args = part.function_call["arguments"]
             result = await self._resolve_and_call_function(name, args, response)
-            content, image = self._process_tool_result(result)
+            if isinstance(result, tuple) and len(result) == 2:
+                content, image = result
+            else:
+                content, image = result, None
             if isinstance(content, dict):
                 content = await _serialize_dict(content)
         except StopLoopException:
@@ -1628,114 +1584,45 @@ class Agentlys(AgentlysBase):
         function_call_parts: list[MessagePart],
         response: Message,
     ) -> Message:
-        """
-        Execute multiple tool calls in parallel and build a combined result message.
-
-        Per Anthropic API requirements, all tool_results must be in a SINGLE user message.
-        Uses asyncio.gather with return_exceptions=True to collect all results even if some fail.
-        """
-        # Execute all tools in parallel
+        """Wait for the whole batch and format results in call order."""
         results = await asyncio.gather(
-            *[
+            *(
                 self._execute_single_tool(part, response)
                 for part in function_call_parts
-            ],
-            return_exceptions=True,  # Don't fail fast - collect all results
+            ),
+            return_exceptions=True,
         )
-
-        # Build combined message with all tool results
-        parts = []
-        formatted_messages = []
-        for i, result in enumerate(results):
-            if isinstance(result, StopLoopException):
+        messages = []
+        for result in results:
+            # Ordinary tool errors are already results. A stop or cancellation
+            # propagates only once the other calls have finished.
+            if isinstance(result, BaseException):
                 raise result
-            # _execute_single_tool handles its own exceptions,
-            # so this path is rare (e.g., task-level failures)
-            if isinstance(result, Exception):
-                function_call_id = function_call_parts[i].function_call_id
-                function_name = function_call_parts[i].function_call["name"]
-                error_content = self._format_exception(result)
-                parts.append(
-                    MessagePart(
-                        type="function_result",
-                        content=error_content,
-                        function_call_id=function_call_id,
-                    )
-                )
-                continue
-
-            function_call_id, function_name, content, image = result
-            formatted_msg = self._format_callback_message_safe(
-                function_name=function_name,
-                function_call_id=function_call_id,
-                content=content,
-                image=image,
-            )
-            formatted_messages.append(formatted_msg)
-            # Extract parts from formatted message
-            parts.extend(formatted_msg.parts)
-
-        # For single function call, return the formatted message directly
-        # to preserve the name attribute (important for OpenAI compatibility)
-        if len(formatted_messages) == 1 and len(parts) == len(
-            formatted_messages[0].parts
-        ):
-            return formatted_messages[0]
-
-        # Create single message with all results for multiple tools
-        return Message(role="function", parts=parts)
+            _, _, message = self._format_tool_result(*result)
+            messages.append(message)
+        return self._combine_tool_results(messages)
 
     async def _stream_functions_parallel(
         self,
         function_call_parts: list[MessagePart],
         response: Message,
     ) -> typing.AsyncGenerator[tuple[str, str, Message], None]:
-        """
-        Execute multiple tool calls in parallel, yielding results as each completes.
-
-        Yields tuples of (function_call_id, function_name, result_message) as each tool finishes.
-        This allows streaming individual results to the UI while tools execute in parallel.
-        """
-        # Create tasks - store as a list for asyncio.wait
+        """Yield (call id, name, message) in completion order."""
         tasks = [
             asyncio.create_task(self._execute_single_tool(part, response))
             for part in function_call_parts
         ]
-
-        # Use asyncio.wait with FIRST_COMPLETED to yield results as they finish
-        pending = set(tasks)
-        while pending:
-            done, pending = await asyncio.wait(
-                pending, return_when=asyncio.FIRST_COMPLETED
-            )
-            for task in done:
-                try:
-                    result = task.result()
-                except StopLoopException:
-                    # Cancel remaining tasks and await them before raising
-                    for t in pending:
-                        t.cancel()
-                    await asyncio.gather(*pending, return_exceptions=True)
-                    raise
-                except Exception as e:
-                    # Handle unexpected exceptions - _execute_single_tool handles
-                    # its own exceptions, so this path is rare
-                    error_msg = Message(
-                        role="function",
-                        content=self._format_exception(e),
-                        function_call_id=None,
-                    )
-                    yield (None, "unknown", error_msg)
-                    continue
-
-                function_call_id, function_name, content, image = result
-                formatted_msg = self._format_callback_message_safe(
-                    function_name=function_name,
-                    function_call_id=function_call_id,
-                    content=content,
-                    image=image,
-                )
-                yield (function_call_id, function_name, formatted_msg)
+        try:
+            for completed in asyncio.as_completed(tasks):
+                result = await completed
+                yield self._format_tool_result(*result)
+        except BaseException:
+            # StopLoopException, task cancellation and generator close all
+            # end this batch. Drain even siblings that finished with an error.
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
 
     @staticmethod
     def _check_parsing_retry_budget(response: Message, retries: int) -> int:
@@ -1926,39 +1813,24 @@ class Agentlys(AgentlysBase):
                     },
                 }
 
+                results = self._stream_functions_parallel(function_call_parts, response)
+                result_messages = []
                 try:
-                    # Execute tools in parallel, streaming results as they complete
-                    all_parts = []
-                    result_messages = []
-                    async for (
-                        function_call_id,
-                        function_name,
-                        result_msg,
-                    ) in self._stream_functions_parallel(function_call_parts, response):
-                        # Yield individual result for UI streaming
-                        yield {
-                            "type": "tool_result",
-                            "data": {
-                                "function_call_id": function_call_id,
-                                "function_name": function_name,
-                                "message": result_msg,
-                            },
-                        }
-                        # Collect for combined message
-                        result_messages.append(result_msg)
-                        all_parts.extend(result_msg.parts)
-
-                    # Build combined message for conversation history
-                    # For single function call, use the formatted message directly
-                    # to preserve the name attribute (important for OpenAI legacy)
-                    if len(result_messages) == 1:
-                        message = result_messages[0]
-                    else:
-                        message = Message(role="function", parts=all_parts)
-
+                    async with aclosing(results):
+                        async for call_id, name, result in results:
+                            yield {
+                                "type": "tool_result",
+                                "data": {
+                                    "function_call_id": call_id,
+                                    "function_name": name,
+                                    "message": result,
+                                },
+                            }
+                            result_messages.append(result)
                 except StopLoopException:
                     return
 
+                message = self._combine_tool_results(result_messages)
                 # Yield combined function results (for consumers that expect it)
                 yield {"type": "function", "message": message}
 

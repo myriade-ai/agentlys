@@ -176,9 +176,7 @@ class TestAnthropic(unittest.TestCase):
 
         mock_create = AsyncMock(return_value=return_value)
         with patch.object(agent.provider.client.messages, "create", mock_create):
-            import asyncio
-
-            asyncio.get_event_loop().run_until_complete(agent.provider.fetch_async())
+            agent.provider.fetch()
             mock_create.assert_called_once()
             call_args = mock_create.call_args
             actual_messages = call_args.kwargs["messages"]
@@ -333,9 +331,7 @@ class TestCacheControlPlacement(unittest.TestCase):
             return_value=FakeAnthropicMessage(role="assistant", content="test")
         )
         with patch.object(agent.provider.client.messages, "create", mock_create):
-            import asyncio
-
-            asyncio.get_event_loop().run_until_complete(agent.provider.fetch_async())
+            agent.provider.fetch()
 
         return mock_create.call_args.kwargs
 
@@ -386,9 +382,7 @@ class TestContextInSystemPrompt(unittest.TestCase):
             return_value=_FakeAnthropicMessage(role="assistant", content="ok")
         )
         with patch.object(agent.provider.client.messages, "create", mock_create):
-            import asyncio
-
-            asyncio.get_event_loop().run_until_complete(agent.provider.fetch_async())
+            agent.provider.fetch()
 
         return mock_create.call_args.kwargs
 
@@ -479,9 +473,7 @@ class TestUserContext(unittest.TestCase):
             return_value=_FakeAnthropicMessage(role="assistant", content="ok")
         )
         with patch.object(agent.provider.client.messages, "create", mock_create):
-            import asyncio
-
-            asyncio.get_event_loop().run_until_complete(agent.provider.fetch_async())
+            agent.provider.fetch()
         return mock_create.call_args.kwargs
 
     def test_user_context_in_user_message_not_system(self):
@@ -595,13 +587,7 @@ class TestCacheBreakpointOnPreviousIteration(unittest.TestCase):
             return_value=_FakeAnthropicMessage(role="assistant", content="ok")
         )
         with patch.object(agent.provider.client.messages, "create", mock_create):
-            import asyncio
-
-            loop = asyncio.new_event_loop()
-            try:
-                loop.run_until_complete(agent.provider.fetch_async())
-            finally:
-                loop.close()
+            agent.provider.fetch()
         return mock_create.call_args.kwargs
 
     @staticmethod

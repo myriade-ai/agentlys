@@ -1,3 +1,5 @@
+import weakref
+
 from agentlys.chat import Agentlys
 
 
@@ -74,6 +76,38 @@ def test_add_tool_instance():
     assert f"DummyTool-{tool_id}__method1" in function_names
     assert f"DummyTool-{tool_id}__method2" in function_names
     assert f"DummyTool-{tool_id}___private_method" not in function_names
+
+
+def test_reusing_a_tool_class_keeps_schemas_and_instances_independent():
+    first = Agentlys()
+    tool = DummyTool()
+    reference = weakref.ref(tool)
+    first.add_tool(tool, "first")
+    first.enable_tool_search()
+    schema = next(s for s in first.functions_schema if s["name"].endswith("__method2"))
+    schema["parameters"]["properties"]["param"]["type"] = "integer"
+    first.remove_tool("first")
+    del tool
+    assert reference() is None
+
+    second = Agentlys()
+    second.add_tool(DummyTool, "second")
+    schema = next(s for s in second.functions_schema if s["name"].endswith("__method2"))
+    assert schema["name"] == "DummyTool-second__method2"
+    assert "defer_loading" not in schema
+    assert schema["parameters"]["properties"]["param"]["type"] == "string"
+
+
+def test_tool_search_does_not_change_another_agents_explicit_schema():
+    schema = {"name": "query", "parameters": {}}
+    first, second = Agentlys(), Agentlys()
+    first.add_function(lambda: None, schema)
+    second.add_function(lambda: None, schema)
+    first.enable_tool_search()
+
+    assert first.functions_schema[0]["defer_loading"]
+    assert "defer_loading" not in second.functions_schema[0]
+    assert "defer_loading" not in schema
 
 
 class OtherTool:
